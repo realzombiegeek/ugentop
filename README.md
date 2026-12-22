@@ -40,3 +40,10 @@ terminal codes and limited in size and rate. The client list shows only program 
 command lines, which can contain passwords, so look before sharing a screenshot.
 
 `python3 tests/test_security.py` replays the attacks this is meant to stop, using a fake `docker`. No module needed.
+
+Versions before 1.2 are unsupported and have known flaws. See [SECURITY.md](SECURITY.md) for details and for how to
+report a problem privately.
+
+## License
+
+[MIT](LICENSE)
