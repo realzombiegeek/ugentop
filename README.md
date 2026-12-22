@@ -7,6 +7,8 @@ Shows NPU load, temperature and module RAM as graphs, plus the module's CPU, PCI
 programs are using the module. Tested on one UGen300 M2 with driver, firmware and HailoRT 5.5.0. Not affiliated with
 ASUS or Hailo.
 
+![ugentop during speech-to-text jobs: NPU load, temperature and module RAM graphs, device details, clients and recent jobs](docs/screenshot.png)
+
     ./ugentop              full screen (72x20 or larger)
     ./ugentop -i 0.5       faster samples (0.2 to 10 seconds)
     ./ugentop --once       one JSON sample; --json prints one per interval
