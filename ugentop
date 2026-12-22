@@ -6,11 +6,14 @@ Standard library only. Readings come from HailoRT, which is used from this host 
 installed, otherwise from inside the running container that has the module attached.
 It only reads: it never changes a setting on the module, the driver or the container.
 """
-import argparse, collections, glob, json, os, queue, re, select, shutil, signal, subprocess, sys
+import os, sys
+if __name__ == "__main__":      # Python looks beside the script first; a planted argparse.py there must not run
+    sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != os.path.dirname(os.path.realpath(__file__))]
+import argparse, collections, glob, io, json, queue, re, select, shutil, signal, subprocess
 import termios, threading, time, tty, unicodedata
 from datetime import datetime
 
-VERSION = "1.0"
+VERSION = "1.2"
 
 # ───────────────────────────── collector (runs next to HailoRT) ─────────────────────────────
 # Must stay its own process: the HailoRT call holds Python's lock for the whole sampling window.
@@ -34,6 +37,14 @@ except Exception: pass
 out(t="info", **info)
 
 tick = os.sysconf("SC_CLK_TCK"); page = os.sysconf("SC_PAGE_SIZE"); prev = {}
+def short(argv):                  # program and script only: arguments can hold passwords
+    name = os.path.basename((argv[0].split() or ["?"])[0])
+    if not name.startswith(("python", "node", "bash", "sh", "perl", "ruby")): return name
+    for i, a in enumerate(argv[1:], 1):
+        if a in ("-c", "-e"): return name + " " + a
+        if a == "-m": return " ".join([name, a] + argv[i + 1:i + 2])
+        if not a.startswith("-"): return name + " " + os.path.basename(a)
+    return name
 def clients():
     me, found, now = os.getpid(), [], time.monotonic()
     for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -42,13 +53,13 @@ def clients():
             if int(pid) == me: continue
             n = sum(os.readlink(p + "/fd/" + f).startswith(("/dev/h1x", "/dev/hailo")) for f in os.listdir(p + "/fd"))
             if not n: continue
-            cmd = open(p + "/cmdline").read().replace("\0", " ").strip()
+            argv = open(p + "/cmdline", errors="replace").read().rstrip("\0").split("\0"); cmd = " ".join(argv); name = short(argv)
             if cmd.startswith("hailortcli monitor"): continue
-            if "ugentop-collector" in cmd: cmd = "ugentop (another monitor window)"
+            if "ugentop-collector" in cmd: name = cmd = "ugentop (another monitor window)"
             s = open(p + "/stat").read().rsplit(")", 1)[1].split()
         except (OSError, IndexError): continue
         cpu = int(s[11]) + int(s[12]); old = prev.get(pid); prev[pid] = (cpu, now)
-        found.append({"pid": int(pid), "cmd": cmd, "handles": n, "threads": int(s[17]), "rss": int(s[21]) * page,
+        found.append({"pid": int(pid), "name": name[:60], "cmd": cmd[:300], "handles": n, "threads": int(s[17]), "rss": int(s[21]) * page,
                       "cpu": 100 * (cpu - old[0]) / tick / max(now - old[1], .01) if old else 0.0})
     return found
 bad = 0
@@ -70,21 +81,65 @@ def read(path, default=""):
         with open(path) as f: return f.read().strip()
     except OSError: return default
 
+DOCKER = ["docker"]
+MAX_LINE, MAX_OUT = 1 << 16, 1 << 20      # nothing a container sends may grow without limit
+
 def run(*cmd, timeout=10):
-    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).stdout
-    except (OSError, subprocess.SubprocessError): return ""
+    """Output of a command, cut at MAX_OUT. Empty if it cannot be started."""
+    try: p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError: return ""
+    killer = threading.Timer(timeout, p.kill); killer.start()
+    try: return p.stdout.read(MAX_OUT).decode("utf-8", "replace")
+    finally: killer.cancel(); p.kill(); p.stdout.close(); p.wait()
 
 def containers_with_device():
-    """Running containers that were given a /dev/h1x-* or /dev/hailo* node."""
-    ids = run("docker", "ps", "-q").split()
+    """Running containers that were given a /dev/h1x-* or /dev/hailo* node. Asks Docker for names and devices only,
+    because a full inspect also returns every container's passwords and keys."""
+    ids = run(*DOCKER, "ps", "-q").split()
     if not ids: return []
-    try: data = json.loads(run("docker", "inspect", *ids) or "[]")
-    except ValueError: return []
-    return sorted(c["Name"].lstrip("/") for c in data
-                  if any(re.match(r"/dev/(h1x|hailo)", d.get("PathOnHost", "")) for d in c["HostConfig"].get("Devices") or []))
+    rows = run(*DOCKER, "inspect", "--format", "{{.Name}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}", *ids).splitlines()
+    found = [x.split() for x in rows if re.search(r" /dev/(h1x|hailo)", x)]
+    return sorted(n for n in (f[0].lstrip("/") for f in found) if NAME.fullmatch(n))
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")       # Docker's own rule; also keeps options like --privileged out
 
+# Python started with -c looks for modules in the current folder first, so a planted hailo_platform.py would run.
+# Start it from / and, where Python has it (3.11+), with the safe-path option.
+PY = [sys.executable] + (["-P"] if sys.version_info >= (3, 11) else [])
+LOCAL = {"cwd": "/", "env": {**os.environ, "HAILORT_LOGGER_PATH": "NONE"}}
 def native():
-    return subprocess.run([sys.executable, "-c", "import hailo_platform"], capture_output=True).returncode == 0
+    return subprocess.run(PY + ["-c", "import hailo_platform"], capture_output=True, stdin=subprocess.DEVNULL, **LOCAL).returncode == 0
+
+# ───────────────────────────── checking what the container sends ─────────────────────────────
+def clean(x, n=200):
+    """Printable text only: no escape codes, line breaks or text-direction tricks."""
+    return "".join(c if c != "\t" else " " for c in str(x)[:n] if c == "\t" or unicodedata.category(c)[0] != "C" and c not in "\u2028\u2029")
+def num(x, lo, hi):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not lo <= x <= hi: raise ValueError("bad number")      # NaN fails too
+    return x
+def check(line):
+    """One helper message with only known, sane fields, or None."""
+    try:
+        m = json.loads(line); k = m["t"]
+        if k == "s":
+            o = {"t": "s", "nnc": max(0, num(m["nnc"], -1, 101)), "cpu": max(0, num(m["cpu"], -1, 101)), "dsp": num(m["dsp"], -1, 101),
+                 "total": num(m["total"], 1, 2**50), "t0": num(m["t0"], -100, 300), "t1": num(m["t1"], -100, 300)}
+            o["ram"] = num(m["ram"], 0, o["total"])
+            o["clients"] = [{"name": clean(c["name"], 60), "cmd": clean(c["cmd"], 300), "cpu": num(c["cpu"], 0, 1e6),
+                             **{f: int(num(c[f], 0, 2**50)) for f in ("pid", "handles", "threads", "rss")}} for c in m["clients"][:64]]
+            return o
+        if k == "info": return {"t": k, **{f: clean(m[f], 40) for f in ("id", "hailort", "fw", "arch") if f in m}}
+        if k == "err": return {"t": k, "msg": clean(m["msg"])}
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError): pass
+    return None
+def lines(raw):
+    """Text lines of a pipe. Only a real newline ends a line, so a carriage return cannot fake the start of one.
+    What goes past MAX_LINE is dropped, slowly, so an endless line cannot take the processor either."""
+    stream = io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n"); skip = False
+    while line := stream.readline(MAX_LINE):
+        whole = line.endswith("\n")
+        if not skip and (whole or len(line) < MAX_LINE): yield line
+        skip = not whole
+        if skip: time.sleep(.001)
 
 class Pcie:
     """Link, error counters and interrupts, straight from the kernel (no root needed)."""
@@ -120,12 +175,13 @@ class Pcie:
 HIST = 7200
 class State:
     def __init__(self, a):
-        self.a, self.q = a, queue.Queue()
+        self.a, self.q = a, queue.Queue(maxsize=1000)
         self.hist = {k: collections.deque(maxlen=HIST) for k in ("nnc", "cpu", "ram", "temp")}
         self.jobs = collections.deque(maxlen=200)
         self.info, self.s, self.volt, self.err, self.source = {}, None, None, "starting", ""
         self.pcie, self.link, self.shared = Pcie(), {}, []
         self.t_last, self.proc, self.logproc, self.stop = 0, None, None, threading.Event()
+        self.t_volt = -1e9
         self.reset()
     def reset(self):
         self.t_start, self.n, self.sum, self.peak, self.busy = time.time(), 0, collections.Counter(), {}, 0.0
@@ -133,10 +189,10 @@ class State:
     def command(self):
         self.shared = containers_with_device()
         name = self.a.container
-        if not name and native(): return [sys.executable, "-u", "-c", COLLECTOR], "this host", None
+        if not name and native(): return PY + ["-u", "-c", COLLECTOR], "this host", None
         name = name or (self.shared[0] if self.shared else None)
         if not name: return None, "", None
-        return ["docker", "exec", "-i", name, "python3", "-u", "-c", COLLECTOR], name, name
+        return [*DOCKER, "exec", "-i", "-w", "/", name, "python3", "-u", "-c", COLLECTOR], name, name
 
     def collect(self):
         """Keeps one collector alive; finds the container again if it was restarted."""
@@ -147,40 +203,45 @@ class State:
                 self.q.put({"t": "down", "msg": "no running container has the module attached" if self.pcie.node else "no Hailo device found on this machine"})
             else:
                 try:
-                    self.proc = subprocess.Popen(cmd + [str(self.a.interval)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    self.proc = subprocess.Popen(cmd + [str(self.a.interval)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                 **(LOCAL if not container else {}))
                     tail = collections.deque(maxlen=5)
-                    threading.Thread(target=lambda e=self.proc.stderr, t=tail: t.extend(e), daemon=True).start()
+                    threading.Thread(target=lambda e=self.proc.stderr, t=tail: t.extend(x[:500] for x in lines(e)), daemon=True).start()
                     self.q.put({"t": "src", "name": src})
                     if container: threading.Thread(target=self.logs, args=(container,), daemon=True).start()
-                    for line in self.proc.stdout:
-                        try: self.q.put(json.loads(line))
-                        except ValueError: pass
+                    seen = {}
+                    for line in lines(self.proc.stdout):
+                        m, now = check(line), time.monotonic()
+                        # at most two of a kind per interval; the pause makes a flooding sender wait
+                        if not m or now - seen.get(m["t"], -1e9) < self.a.interval / 2: time.sleep(.01); continue
+                        seen[m["t"]] = now; self.q.put(m)
                     self.proc.wait(); time.sleep(.1)
-                    why = next((x.strip() for x in reversed(tail) if x.strip()), "the reader stopped")
+                    why = next((x for x in map(clean, reversed(tail)) if x.strip()), "the reader stopped")
                     self.q.put({"t": "down", "msg": why})
-                except OSError as e: self.q.put({"t": "down", "msg": str(e)})
+                except OSError as e: self.q.put({"t": "down", "msg": clean(e)})
                 if self.logproc: self.logproc.terminate()
             wait = 3 if time.time() - began > 60 else min(60, wait * 2)      # each reopen costs module memory
             self.stop.wait(wait)
 
     def logs(self, name):
         """Finished jobs, from the timing lines the speech service prints (it never logs the text)."""
-        try: p = self.logproc = subprocess.Popen(["docker", "logs", "-f", "-t", "--tail", "200", name], stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        try: p = self.logproc = subprocess.Popen([*DOCKER, "logs", "-f", "-t", "--tail", "200", name], stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError: return
-        for line in p.stdout:
-            m = re.match(r"(\S+) ([\d.]+)s of audio in ([\d.]+)s", line)
-            if m: self.q.put({"t": "job", "at": m[1], "audio": float(m[2]), "took": float(m[3])})
+        for line in lines(p.stdout):
+            m = re.match(r"(\d{4}-\d\d-\d\dT[\d:.]{8,18}(?:Z|[+-]\d\d:\d\d)) (\d{1,7}(?:\.\d{1,6})?)s of audio in (\d{1,7}(?:\.\d{1,6})?)s", line)
+            if m: self.q.put({"t": "job", "at": clean(m[1]), "audio": float(m[2]), "took": float(m[3])})
         p.wait()
 
     def ask_voltage(self):
         """One reading per key press. Only Hailo's CLI can read the voltage, and each opening of the module
-        leaves about 5 MB of its memory in use (seen with firmware 5.5.0), so this is never polled."""
-        if not self.s or self.volt == "...": return
+        leaves about 5 MB of its memory in use (seen with firmware 5.5.0), so this is never polled and works once in 30 seconds."""
+        if not self.s or self.volt == "..." or time.monotonic() - self.t_volt < 30: return
+        self.t_volt = time.monotonic()
         old, self.volt = self.volt, "..."
         def go():
-            pre = [] if self.source == "this host" else ["docker", "exec", self.source]
-            m = re.search(re.escape(self.info.get("id", "?")) + r".*?(\d+)\s*$", run(*pre, "timeout", "-s", "KILL", "1.8", "hailortcli", "monitor"), re.M)
+            pre = [] if self.source == "this host" else [*DOCKER, "exec", self.source]
+            m = re.search(re.escape(self.info.get("id", "?")) + r".*?\b(\d{1,5})\s*$", run(*pre, "timeout", "-s", "KILL", "1.8", "hailortcli", "monitor"), re.M)
             self.q.put({"t": "volt", "mv": int(m[1]) if m else old})
         threading.Thread(target=go, daemon=True).start()
     def start(self): threading.Thread(target=self.collect, daemon=True).start()
@@ -205,7 +266,7 @@ class State:
             if m["at"] not in {j["at"] for j in self.jobs}: self.jobs.append(m)
         elif k == "s":
             m["temp"] = max(m["t0"], m["t1"]); m["ram_pct"] = 100 * m["ram"] / m["total"] if m["total"] > 0 else 0
-            now = time.time(); dt = min(now - self.t_last, 3 * self.a.interval) if self.t_last else self.a.interval
+            now = time.monotonic(); dt = min(now - self.t_last, 3 * self.a.interval) if self.t_last else self.a.interval
             self.s, self.err, self.t_last, self.link = m, "", now, self.pcie.sample()
             vals = {"nnc": m["nnc"], "cpu": m["cpu"], "ram": m["ram_pct"], "temp": m["temp"]}
             self.n += 1
@@ -213,6 +274,10 @@ class State:
                 self.hist[x].append(max(0, v)); self.sum[x] += v; self.peak[x] = max(self.peak.get(x, 0), v)
             self.busy += dt * max(0, m["nnc"]) / 100
             return True
+    def stale(self):
+        """Seconds since the last reading, if that is too long; 0 while readings are fresh."""
+        age = time.monotonic() - self.t_last
+        return age if self.s and age > max(3, 3 * self.a.interval) else 0
     def avg(self, k): return self.sum[k] / self.n if self.n else 0
 
 # ───────────────────────────── drawing ─────────────────────────────
@@ -286,7 +351,7 @@ def size(b): return f"{b / 2**30:.2f}G" if b >= 2**30 else f"{b / 2**20:.0f}M"
 
 ZOOMS = (1, 2, 5, 15, 30)
 class UI:
-    def __init__(self, st): self.st, self.zoom, self.paused, self.help, self.f = st, 0, False, False, st.a.fahrenheit
+    def __init__(self, st): self.st, self.zoom, self.paused, self.help, self.full, self.f = st, 0, False, False, False, st.a.fahrenheit
     def deg(self, c, unit=True): return f"{c * 9 / 5 + 32 if self.f else c:.1f}" + (("°F" if self.f else "°C") if unit else "")
     def heat(self, c): return BAD if c >= self.st.a.crit else WARN if c >= self.st.a.warn else OK
 
@@ -305,7 +370,7 @@ class UI:
         self.clients(cv, d, top + mid, w - d, ch)
         if bot - ch >= 3: self.jobs(cv, d, top + mid + ch, w - d, bot - ch)
         x = 1
-        for k, t in (("q", "uit"), ("p", "ause"), ("z", "oom"), ("f", " °C/°F"), ("r", "eset stats"), ("h", "elp")):
+        for k, t in (("q", "uit"), ("p", "ause"), ("z", "oom"), ("f", " °C/°F"), ("r", "eset stats"), ("c", "ommands"), ("h", "elp")):
             x = cv.put(x, h - 1, k, KEY, True); x = cv.put(x, h - 1, t, DIM) + 2
         if self.paused: cv.put(x, h - 1, "PAUSED", WARN, True)
         if self.help: self.helpbox(cv)
@@ -325,13 +390,15 @@ class UI:
             for i in range(0, min(len(st.err), (side - 4) * (h - 6)), side - 4): cv.put(bx + 2, y + 4 + i // (side - 4), st.err[i:i + side - 4], TEXT)
             return
         mw = side - 17
+        old = st.stale()
+        if old: cv.put(bx + 10, y + 1, f" STALE: no reading for {dur(old)} ", BAD, True, limit=side - 12)
         rows = [("NPU", s["nnc"] / 100, "nnc", f"{s['nnc']:5.1f}%"), ("CPU", s["cpu"] / 100, "cpu", f"{s['cpu']:5.1f}%"),
                 ("RAM", s["ram_pct"] / 100, "ram", f"{s['ram_pct']:5.1f}%"),
                 ("Temp", (s["temp"] - 20) / (st.a.crit - 20), "temp", f"{self.deg(s['temp'], 0):>5}°" + "CF"[self.f])]
         if s.get("dsp", -1) >= 0: rows.insert(1, ("DSP", s["dsp"] / 100, "cpu", f"{s['dsp']:5.1f}%"))
         r = y + 2
         for lab, f, g, val in rows:
-            cv.put(bx + 2, r, lab, TITLE, True); meter(cv, bx + 7, r, mw, f, g); cv.put(bx + side - 9, r, val, self.heat(s["temp"]) if g == "temp" else TEXT); r += 1
+            cv.put(bx + 2, r, lab, TITLE, True); meter(cv, bx + 7, r, mw, f, g); cv.put(bx + side - 9, r, val, DIM if old else self.heat(s["temp"]) if g == "temp" else TEXT); r += 1
         extra = [f"avg {st.avg('nnc'):.1f}%  peak {st.peak.get('nnc', 0):.0f}%  busy {dur(st.busy)}", f"watching for {dur(time.time() - st.t_start)}",
                  f"voltage {st.volt} mV (v: again)" if st.volt else "voltage: press v"]
         for e in extra:
@@ -346,7 +413,7 @@ class UI:
         graph(cv, x + 7, y + 1, w - 8, h - 3, hist, "temp", lo, hi, z)
         cv.put(x + 1, y + 1, f"{self.deg(hi, 0):>5}", DIM); cv.put(x + 1, y + h - 3, f"{self.deg(lo, 0):>5}", DIM)
         if s:
-            p = cv.put(x + 2, y + h - 2, self.deg(s["temp"]), self.heat(s["temp"]), True)
+            p = cv.put(x + 2, y + h - 2, self.deg(s["temp"]), DIM if st.stale() else self.heat(s["temp"]), True)
             cv.put(p, y + h - 2, f"  sensors {self.deg(s['t0'], 0)} / {self.deg(s['t1'], 0)}  peak {self.deg(st.peak.get('temp', 0), 0)}", TEXT, limit=x + w - 1 - p)
 
     def ram(self, cv, x, y, w, h):
@@ -377,10 +444,10 @@ class UI:
         s = self.st.s; cl = s["clients"] if s else []
         others = [c for c in self.st.shared if c != self.st.source]
         cv.box(x, y, w, h, EDGE["cli"], "clients", right=f"{len(cl)} open")
-        cv.put(x + 2, y + 1, f"{'pid':>6} {'host cpu':>8} {'host ram':>8} {'thr':>4}  command", DIM, limit=w - 3)
+        cv.put(x + 2, y + 1, f"{'pid':>6} {'host cpu':>8} {'host ram':>8} {'thr':>4}  {'full command' if self.full else 'program'}", DIM, limit=w - 3)
         for r, c in enumerate(cl[:h - 3]):
             p = cv.put(x + 2, y + 2 + r, f"{c['pid']:>6} {c['cpu']:>7.1f}% {size(c['rss']):>8} {c['threads']:>4}  ", TEXT)
-            cv.put(p, y + 2 + r, c["cmd"], TITLE, limit=x + w - 1 - p)
+            cv.put(p, y + 2 + r, c["cmd" if self.full else "name"], TITLE, limit=x + w - 1 - p)
         if not cl and h > 3: cv.put(x + 2, y + 2, "nothing is using the module" if s else "-", DIM, limit=w - 3)
         if others: cv.put(x + 2, y + h - 1, f" also attached: {', '.join(others)} ", DIM, limit=w - 4)
 
@@ -390,7 +457,7 @@ class UI:
         if not jobs: cv.put(x + 2, y + 1, "none logged yet", DIM); return
         for r, j in enumerate(reversed(jobs[-(h - 2):])):
             try: at = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", j["at"]).replace("Z", "+00:00")).astimezone().strftime("%d %b %H:%M:%S")
-            except ValueError: at = j["at"][:15]
+            except (ValueError, OverflowError): at = j["at"][:15]
             sp = j["audio"] / j["took"] if j["took"] else 0
             p = cv.put(x + 2, y + 1 + r, at, DIM, limit=w - 3)
             p = cv.put(p, y + 1 + r, f" {j['audio']:>6.1f}s audio in {j['took']:>5.2f}s", TEXT, limit=x + w - 1 - p)
@@ -399,7 +466,8 @@ class UI:
     def helpbox(self, cv):
         t = ["q / Ctrl-C  quit", "p / space   pause the display", "z / Z       zoom the graphs out / in", "f           Celsius / Fahrenheit",
              "r           reset average, peak and busy time",
-             "v           read voltage once (costs a few MB of module RAM)", "", "NPU  = neural core busy time, averaged over each sample",
+             "c           show full client commands (may contain passwords)",
+             "v           read voltage (uses module RAM; once in 30 s)", "", "NPU  = neural core busy time, averaged over each sample",
              "CPU  = the module's own processor, not this machine's", "RAM  = the module's own memory", "Host cpu / ram = what the client uses on this machine", "",
              "Power, clock speed and throttling are not shown because", "firmware 5.5.0 does not report them on the Hailo-10H."]
         w, h = 66, len(t) + 2; x, y = (cv.w - w) // 2, max(0, (cv.h - h) // 2)
@@ -426,13 +494,15 @@ def interactive(st):
                     if k == "z": ui.zoom = (ui.zoom + 1) % len(ZOOMS)
                     if k == "Z": ui.zoom = (ui.zoom - 1) % len(ZOOMS)
                     if k == "f": ui.f = not ui.f
+                    if k == "c": ui.full = not ui.full
                     if k == "r": st.reset()
                     if k == "v": st.ask_voltage()
                     if k in "h?": ui.help = not ui.help
                     if k == "\x1b": ui.help = False
                     dirty = True
-            while not st.q.empty():
-                st.take(st.q.get()); dirty |= not ui.paused
+            for _ in range(200):                 # bounded, so a flood of messages cannot lock up the keys
+                try: st.take(st.q.get_nowait()); dirty |= not ui.paused
+                except queue.Empty: break
             size_ = shutil.get_terminal_size()
             if size_ != shape: shape, prev, dirty = size_, [], True; sys.stdout.write("\x1b[2J")
             if not ui.paused and time.time() - t_draw >= 1: dirty = True
@@ -462,7 +532,7 @@ def record(st, once):
                                   "ram_used": s["ram"], "ram_total": s["total"], "temp_c": round(s["temp"], 1),
                                   "clients": len(s["clients"]), "pcie": st.link}), flush=True)
                 if once: return 0
-            if once and time.time() > deadline: print("ugentop: no reading:", st.err, file=sys.stderr); return 1
+            if once and time.time() > deadline: print("ugentop: no reading:", clean(st.err), file=sys.stderr); return 1
     except KeyboardInterrupt: return 0
     except BrokenPipeError: os.dup2(os.open(os.devnull, os.O_WRONLY), 1); return 0
     finally: st.close()
@@ -478,6 +548,7 @@ def main():
     ap.add_argument("--once", action="store_true", help="print one JSON sample and exit")
     ap.add_argument("--version", action="version", version="ugentop " + VERSION)
     a = ap.parse_args()
+    if a.container and not NAME.fullmatch(a.container): ap.error("--container must be a plain container name or id")
     if not .2 <= a.interval <= 10: ap.error("--interval must be between 0.2 and 10")
     if not 20 < a.warn <= a.crit: ap.error("--warn must be above 20 and not above --crit")
     st = State(a)

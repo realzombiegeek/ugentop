@@ -12,7 +12,7 @@ ASUS or Hailo.
     ./ugentop --once       one JSON sample; --json prints one per interval
     ./ugentop --help       all options
 
-Keys: `q` quit, `p` pause, `z`/`Z` zoom the graphs, `f` °C/°F, `r` reset stats, `v` read the voltage once, `h` help.
+Keys: `q` quit, `p` pause, `z`/`Z` zoom the graphs, `f` °C/°F, `r` reset stats, `v` read the voltage, `c` show full client commands, `h` help.
 
 **How it reads:** it needs HailoRT with its Python binding (`hailo_platform`). If that is installed on the host it is used
 directly (not tested yet). Otherwise ugentop finds a running Docker container that was given the module (`/dev/h1x-*`)
@@ -25,8 +25,18 @@ Link, error and interrupt figures come from the kernel on this host.
 
 **Not shown:** power, clock speed and throttling. Firmware 5.5.0 does not report them on the Hailo-10H.
 The 70/85 °C colour marks are display choices (`--warn`, `--crit`), not limits published by Hailo or ASUS.
+If readings stop arriving, the load panel says STALE and the values turn grey.
 "Clients" lists processes in the container being read; other containers given the module are only named.
 
 **Module memory:** with firmware 5.5.0, every program that opens the module leaves about 5 MB of its 7 GB in use after
 closing (measured 2026-12-22; Hailo's own `hailortcli monitor` does it too). ugentop therefore holds one connection and
 reads voltage only on request. Leave one window open rather than starting `--once` from a frequent timer; use `--json`.
+
+## Security
+
+ugentop needs permission to use Docker when HailoRT is only in a container, and Docker access amounts to root on the
+host. It opens no ports, writes no files and never needs sudo. Everything a container sends is checked, cleaned of
+terminal codes and limited in size and rate. The client list shows only program and script names; `c` shows the full
+command lines, which can contain passwords, so look before sharing a screenshot.
+
+`python3 tests/test_security.py` replays the attacks this is meant to stop, using a fake `docker`. No module needed.
